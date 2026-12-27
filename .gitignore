@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+build_light/
+.pytest_cache/
+*.dbm
+*.srt
+*.ass
+*.vtt
+.subfetch_cache/

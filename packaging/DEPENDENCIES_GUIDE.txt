@@ -1,0 +1,60 @@
+======================================================================
+SubFetch (Light Edition) - Dependency Installation & Recovery Guide
+======================================================================
+
+SubFetch needs two things to run all features:
+  1. Python 3.11 or newer + Python packages (REQUIRED to run SubFetch)
+  2. FFmpeg & FFprobe (OPTIONAL - only needed for extracting embedded
+     subtitles from MKV/MP4 files; online subtitle search & download
+     work without FFmpeg)
+
+If automatic downloading during setup was blocked (for example by an
+offline PC, firewall, VPN, or proxy), follow any option below:
+
+----------------------------------------------------------------------
+OPTION 1: Re-run the Built-in Repair Tool (Recommended once online)
+----------------------------------------------------------------------
+Double-click "Repair-Dependencies.bat" inside this folder (or run
+"Repair or Install Dependencies" from the Start Menu). It checks what
+is already installed locally and only downloads missing pieces.
+
+----------------------------------------------------------------------
+OPTION 2: Install Dependencies via Windows Package Manager (winget)
+----------------------------------------------------------------------
+Open PowerShell or Command Prompt and run:
+
+  winget install --id Python.Python.3.13 -e
+  winget install --id Gyan.FFmpeg.Essentials -e
+
+Then close and reopen your terminal, and run:
+  Repair-Dependencies.bat
+
+----------------------------------------------------------------------
+OPTION 3: Install Manually Using Official Downloads
+----------------------------------------------------------------------
+1. Python 3.11+ (Windows 64-bit):
+   https://www.python.org/downloads/windows/
+   IMPORTANT: Check "Add python.exe to PATH" during Python setup.
+
+2. FFmpeg & FFprobe (optional, for embedded subtitle extraction):
+   - Primary: https://www.gyan.dev/ffmpeg/builds/  (ffmpeg-release-essentials.zip)
+   - Mirror:  https://github.com/BtbN/FFmpeg-Builds/releases
+   Copy "ffmpeg.exe" and "ffprobe.exe" into the "ffmpeg" subfolder
+   inside your SubFetch install folder (or anywhere on your PATH).
+
+3. Install SubFetch Python packages manually:
+   Open Command Prompt / PowerShell inside the SubFetch folder and run:
+
+     python -m venv .venv
+     .venv\Scripts\python.exe -m pip install --upgrade pip setuptools wheel
+     .venv\Scripts\python.exe -m pip install --no-build-isolation .\app
+
+----------------------------------------------------------------------
+OPTION 4: Fully Offline / Air-Gapped PC
+----------------------------------------------------------------------
+Use the standalone offline installer:
+  SubFetch-Setup-0.1.0.exe
+It bundles Python, PySide6, and FFmpeg/FFprobe with zero internet needed.
+
+Check "install.log" in this folder for exact error messages.
+======================================================================

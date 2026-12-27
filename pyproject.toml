@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "subfetch"
+version = "0.1.0"
+description = "Desktop GUI and CLI app for searching, previewing, downloading, and extracting subtitles for media files."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "subliminal>=2.8.0",
+    "guessit>=4.5.0",
+    "babelfish>=0.6.1",
+    "requests>=2.31.0",
+    "charset-normalizer>=3.3.0",
+    "rich>=13.7.0",
+    "typer>=0.12.0",
+    "PySide6>=6.8.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+subfetch = "subfetch.cli:app"
+subfetch-gui = "subfetch.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

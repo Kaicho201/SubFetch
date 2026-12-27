@@ -216,20 +216,22 @@ class SettingsDialog(QDialog):
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("SubFetch Settings")
-        self.resize(620, 620)
+        self.resize(780, 680)
         self._config = config
 
         layout = QVBoxLayout(self)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         container = QWidget()
         form_root = QVBoxLayout(container)
 
         # 1. Languages & Naming
-        general_group = QGroupBox("General & Subtitle Naming")
+        general_group = QGroupBox("General && Subtitle Naming")
         general_form = QFormLayout(general_group)
+        general_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.lang_input = QLineEdit(", ".join(config.languages))
         self.lang_input.setPlaceholderText("e.g. en, hi, es")
@@ -266,15 +268,17 @@ class SettingsDialog(QDialog):
         prov_layout = QVBoxLayout(prov_group)
         self.provider_checks: dict[str, QCheckBox] = {}
         for key, meta in PROVIDER_METADATA.items():
-            cb = QCheckBox(f"{meta['label']} — {meta['description']}")
+            label_text = f"{meta['label']} — {meta['description']}".replace("&", "&&")
+            cb = QCheckBox(label_text)
             cb.setChecked(key in config.enabled_providers)
             self.provider_checks[key] = cb
             prov_layout.addWidget(cb)
         form_root.addWidget(prov_group)
 
         # 3. API Keys (optional)
-        api_group = QGroupBox("Optional API Keys & Accounts (Higher Quotas & Exact Hash Matching)")
+        api_group = QGroupBox("Optional API Keys && Accounts (Higher Quotas && Exact Hash Matching)")
         api_form = QFormLayout(api_group)
+        api_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.os_api_input = QLineEdit(config.opensubtitles_api_key)
         self.os_api_input.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
@@ -344,7 +348,7 @@ class MainWindow(QMainWindow):
     def __init__(self, initial_paths: list[Path] | None = None) -> None:
         super().__init__()
         self.setWindowTitle(f"SubFetch v{__version__} — Media Subtitle Downloader & Extractor")
-        self.resize(1240, 780)
+        self.resize(1280, 780)
         self.setAcceptDrops(True)
 
         self.config = load_config()
@@ -444,18 +448,20 @@ class MainWindow(QMainWindow):
         left_layout.addLayout(queue_header)
 
         self.media_table = QTableWidget(0, 5)
-        self.media_table.setHorizontalHeaderLabels(["File", "Detected", "Existing", "Embedded", "Status"])
+        self.media_table.setHorizontalHeaderLabels(["File", "Title", "Subs", "Emb", "Status"])
         self.media_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.media_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.media_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.media_table.setAlternatingRowColors(True)
         self.media_table.verticalHeader().setVisible(False)
         m_header = self.media_table.horizontalHeader()
+        m_header.setStretchLastSection(False)
         m_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        m_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        m_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         m_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         m_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         m_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.media_table.setColumnWidth(1, 130)
         self.media_table.itemSelectionChanged.connect(self._on_media_selected)
         left_layout.addWidget(self.media_table)
 
@@ -529,7 +535,8 @@ class MainWindow(QMainWindow):
         c_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         c_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         c_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        c_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        c_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        self.cand_table.setColumnWidth(5, 190)
         self.cand_table.itemSelectionChanged.connect(self._on_candidate_selected)
         self.cand_table.itemDoubleClicked.connect(lambda _: self._on_preview_candidate())
         online_layout.addWidget(self.cand_table, 3)
@@ -606,7 +613,7 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(self.tabs, 1)
 
         splitter.addWidget(right_card)
-        splitter.setSizes([450, 770])
+        splitter.setSizes([510, 750])
         root.addWidget(splitter, 1)
 
         # --- Bottom Activity Log & Progress ---

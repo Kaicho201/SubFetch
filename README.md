@@ -11,7 +11,8 @@ A Windows Desktop GUI and CLI application for searching, previewing, downloading
 - **Zero-Config Subtitle Search**: Works immediately out of the box with keyless providers (**OpenSubtitles v3**, **BSPlayer Hash**, **Gestdown**, **Podnapisi**, **Subtis**), plus optional **OpenSubtitles.com REST API v1** and **SubDL API v1** support.
 - **Exact Hash & Metadata Sync Ranking**: Computes standard 64-bit OpenSubtitles file hashes and parses release details (`guessit`) to rank candidates by **Exact Hash**, **Title**, **Year / SxxExx**, **Release Group**, **Source**, and **Resolution**.
 - **Preview Before Saving**: Inspect timestamped dialogue lines in the built-in cue previewer before writing `.srt` files—cached in memory so downloading after previewing never fetches twice.
-- **Embedded Subtitle Extractor**: Uses `ffprobe` and `ffmpeg` to inspect and extract subtitle tracks inside `.mkv` / `.mp4` containers to clean UTF-8 `.srt` (or native `.ass` / `.sup` / `.sub`).
+- **Embedded Subtitle Extractor & Muxer**: Uses `ffprobe` and `ffmpeg` to extract container tracks to clean UTF-8 `.srt`—or mux external `.srt` files directly into `.mkv` / `.mp4` containers (`subfetch mux`).
+- **Subtitle Tools & Multi-Language Batching**: Shift timestamps (`+/- ms`), convert FPS (`23.976 ↔ 25.000`), strip ads/`[SDH]` tags, convert `.ass`/`.vtt` ↔ `.srt`, merge bilingual subtitles, keep automatic `.bak` backups, and fetch all selected languages in one pass.
 - **Desktop GUI + CLI + Explorer Integration**: Drag & drop files/folders onto the window, right-click media/folders in Windows Explorer, or script batch downloads from your terminal.
 
 ---
@@ -22,8 +23,8 @@ Download either installer from the [**Releases**](https://github.com/Kaicho201/S
 
 | Installer | Size | Best For |
 | :--- | :---: | :--- |
-| **`SubFetch-Setup-0.1.0.exe`** | ~135 MB | **Offline / All-in-One** — bundles Python, PySide6, all dependencies, and FFmpeg Essentials. Works with zero internet during setup. |
-| **`SubFetch-Setup-0.1.0-light.exe`** | ~2 MB | **Lightweight Web Setup** — detects local Python 3.11+ and FFmpeg first, downloads only missing dependencies (with mirror/`winget` fallbacks), leaves zero `pip` cache, and includes `Repair-Dependencies.bat`. |
+| **`SubFetch-Setup-0.2.0.exe`** | ~135 MB | **Offline / All-in-One** — bundles Python, PySide6, all dependencies, and FFmpeg Essentials. Works with zero internet during setup. |
+| **`SubFetch-Setup-0.2.0-light.exe`** | ~2 MB | **Lightweight Web Setup** — detects local Python 3.11+ and FFmpeg first, downloads only missing dependencies (with mirror/`winget` fallbacks), leaves zero `pip` cache, and includes `Repair-Dependencies.bat`. |
 
 During installation you can optionally enable:
 - Desktop & Start Menu shortcuts
@@ -53,24 +54,29 @@ During installation you can optionally enable:
 - When a container (`.mkv`, `.mp4`, etc.) has internal subtitle streams, open the **Embedded Tracks** tab to see each track's language, codec (`subrip`, `ass`, `mov_text`, `hdmv_pgs_subtitle`), title, and `DEFAULT` / `FORCED` flags.
 - Select a text track and click **Extract as .srt** to save a UTF-8 `.srt` beside your video, or **Extract Native Codec** to copy the raw subtitle stream without conversion.
 
-### 3. Configure Languages, Naming & Optional API Keys (`Settings...`)
+### 3. Subtitle Tools (`Subtitle Tools` Tab)
+
+- **Preview & Resync**: Select an existing subtitle file (or **Browse...**), preview its cues, shift timing by `+/- ms`, or stretch FPS (`23.976 ↔ 24.000 ↔ 25.000 ↔ 29.970`) before saving (automatically keeping `.bak` backups when enabled).
+- **Clean, Convert, Merge & Mux**: Strip promo/watermark lines or `[SDH]` tags, convert between `.srt` / `.ass` / `.vtt`, merge two languages into a bilingual `.srt`, or mux an `.srt` directly into `.mkv` / `.mp4` (`.subbed.*`).
+
+### 4. Configure Languages, Naming & Optional API Keys (`Settings...`)
 
 ![SubFetch Settings Dialog](docs/screenshots/settings-dialog.png)
 
-- **Preferred Languages**: Comma-separated ISO codes (e.g., `en, hi, es`).
+- **Preferred Languages**: Comma-separated ISO codes (e.g., `en, hi, es`), with **Download all preferred languages per video** option.
 - **Subtitle Filename Format**: Save as `Movie.en.srt` (recommended for multi-language) or `Movie.srt`.
-- **Hearing Impaired (SDH)**: Choose `Include`, `Exclude`, or `Prefer/Only`.
+- **Safe Backups & SDH**: Toggle `.bak` backups before overwriting and choose `Include`, `Exclude`, or `Prefer/Only` for Hearing Impaired (SDH).
 - **Providers & Optional API Keys**: Leave API keys blank to use keyless providers immediately, or add free keys/credentials for **OpenSubtitles.com REST API** and **SubDL API** for expanded catalogs and higher daily download quotas.
 
 ---
 
-### 4. Command-Line Interface (`subfetch`)
+### 5. Command-Line Interface (`subfetch`)
 
 If you enabled the `PATH` option during setup (or activated `.venv` in development), run `subfetch` from PowerShell or Command Prompt:
 
 ```powershell
-# Auto-match & download best subtitles for a file or entire folder
-subfetch download "D:\Movies" -l en
+# Auto-match & download best subtitles (use -a / --all-langs for every selected language)
+subfetch download "D:\Movies" -l en -l hi -a
 
 # Interactive mode: preview dialogue cues and choose from ranked candidates or embedded tracks
 subfetch download "D:\Movies\Inception.2010.mkv" -i
@@ -82,12 +88,20 @@ subfetch search "Breaking Bad S01E01" --preview 1
 subfetch extract "D:\Movies\Sample.mkv" --list
 subfetch extract "D:\Movies\Sample.mkv" --track 1
 
-# Show parsed metadata, OpenSubtitles 64-bit hash, existing subs, and embedded streams
+# Resync timing/FPS, clean promo/SDH tags, convert format, merge bilingual, or mux into video
+subfetch sync "Movie.en.srt" --shift-ms 1200 --from-fps 23.976 --to-fps 25
+subfetch clean "Movie.en.srt" --strip-sdh
+subfetch convert "Movie.ass" --to srt
+subfetch merge "Movie.en.srt" "Movie.hi.srt"
+subfetch mux "Movie.mkv" "Movie.en.srt" -l en --title "English"
+
+# Show parsed metadata, hash, existing subs, and check for GitHub release updates
 subfetch info "D:\Movies\Inception.2010.mkv"
+subfetch update-check
 
 # View or update saved settings
 subfetch config show
-subfetch config set --lang en,hi --naming video_lang
+subfetch config set --lang en,hi --all-langs --backup --naming video_lang
 
 # Launch the Desktop GUI from terminal
 subfetch gui

@@ -14,10 +14,16 @@ from rich.table import Table
 
 from subfetch import __version__
 from subfetch.config import load_config, normalize_lang_code, save_config
-from subfetch.engine import SubFetchEngine
-from subfetch.media import analyze_media_file, has_ffmpeg
+from subfetch.engine import SubFetchEngine, check_for_updates
+from subfetch.media import analyze_media_file, backup_existing_file, has_ffmpeg, mux_subtitle_into_video
 from subfetch.models import AppConfig, EmbeddedTrack, MediaFile, SubtitleCandidate
 from subfetch.providers import PROVIDER_METADATA
+from subfetch.subtitles import (
+    clean_subtitle_text,
+    convert_subtitle_format,
+    merge_bilingual_subtitles,
+    shift_subtitle_timing,
+)
 
 app = typer.Typer(
     name="subfetch",
@@ -191,6 +197,8 @@ def download(
     overwrite: bool = typer.Option(False, "--overwrite", "-f", help="Download even if subtitles already exist."),
     no_recursive: bool = typer.Option(False, "--no-recursive", help="Do not scan folders recursively."),
     prefer_embedded: bool = typer.Option(False, "--prefer-embedded", help="Extract matching embedded track first."),
+    all_langs: bool = typer.Option(False, "--all-langs", "-a", help="Download best subtitle for every specified language."),
+    no_backup: bool = typer.Option(False, "--no-backup", help="Do not create .bak backup when overwriting."),
     provider: Optional[list[str]] = typer.Option(None, "--provider", "-p", help="Limit to specific provider(s)."),
     naming: Optional[str] = typer.Option(None, "--naming", help="Filename format: video_lang or video_only."),
 ) -> None:
@@ -200,6 +208,10 @@ def download(
         cfg.naming_mode = naming
     if prefer_embedded:
         cfg.prefer_embedded = True
+    if all_langs:
+        cfg.download_all_languages = True
+    if no_backup:
+        cfg.backup_existing = False
     if provider:
         cfg.enabled_providers = list(provider)
 
@@ -244,7 +256,8 @@ def download(
         )
         detail = str(res.subtitle_path.name) if res.subtitle_path else res.message
         if res.success and res.source_kind != "skipped" and res.subtitle_path:
-            detail = f"{res.subtitle_path.name} — {res.message}"
+            names = ", ".join(p.name for p in res.saved_paths) if len(res.saved_paths) > 1 else res.subtitle_path.name
+            detail = f"{names} — {res.message}"
         results_table.add_row(media.path.name, status_markup, res.provider or res.source_kind, detail)
 
     console.print(results_table)
@@ -398,8 +411,10 @@ def config_show() -> None:
     table.add_column("Setting", style="bold")
     table.add_column("Value")
     table.add_row("Languages", ", ".join(cfg.languages))
+    table.add_row("Download All Languages", str(cfg.download_all_languages))
     table.add_row("Naming Mode", cfg.naming_mode)
     table.add_row("Skip Existing", str(cfg.skip_existing))
+    table.add_row("Backup Existing (.bak)", str(cfg.backup_existing))
     table.add_row("Hearing Impaired", cfg.hearing_impaired)
     table.add_row("Prefer Embedded", str(cfg.prefer_embedded))
     table.add_row("Enabled Providers", ", ".join(cfg.enabled_providers))
@@ -412,8 +427,10 @@ def config_show() -> None:
 @config_app.command("set")
 def config_set(
     lang: Optional[str] = typer.Option(None, "--lang", help="Comma-separated default languages (e.g. en,hi)."),
+    all_langs: Optional[bool] = typer.Option(None, "--all-langs/--single-lang", help="Download all preferred languages per file."),
     naming: Optional[str] = typer.Option(None, "--naming", help="video_lang or video_only."),
     skip_existing: Optional[bool] = typer.Option(None, "--skip-existing/--no-skip-existing"),
+    backup_existing: Optional[bool] = typer.Option(None, "--backup/--no-backup", help="Create .bak before overwriting."),
     hearing_impaired: Optional[str] = typer.Option(None, "--hi", help="include, exclude, or only."),
     opensubtitles_key: Optional[str] = typer.Option(None, "--opensubtitles-key"),
     opensubtitles_user: Optional[str] = typer.Option(None, "--opensubtitles-user"),
@@ -425,12 +442,16 @@ def config_set(
     cfg = load_config()
     if lang is not None:
         cfg.languages = _parse_languages([lang], cfg)
+    if all_langs is not None:
+        cfg.download_all_languages = all_langs
     if naming is not None:
         if naming not in {"video_lang", "video_only"}:
             raise typer.BadParameter("naming must be 'video_lang' or 'video_only'")
         cfg.naming_mode = naming
     if skip_existing is not None:
         cfg.skip_existing = skip_existing
+    if backup_existing is not None:
+        cfg.backup_existing = backup_existing
     if hearing_impaired is not None:
         if hearing_impaired not in {"include", "exclude", "only"}:
             raise typer.BadParameter("--hi must be include, exclude, or only")
@@ -452,6 +473,122 @@ def config_set(
 
     saved_path = save_config(cfg)
     console.print(f"[green]Saved configuration to[/green] {saved_path}")
+
+
+def _write_subtitle_tool_output(source: Path, content: bytes, out: Path | None, backup: bool) -> Path:
+    dest = out or source
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if backup and dest.exists():
+        backup_existing_file(dest)
+    dest.write_bytes(content)
+    return dest
+
+
+@app.command()
+def sync(
+    subtitle: Path = typer.Argument(..., exists=True, dir_okay=False, help="Subtitle file (.srt/.ass/.vtt) to resync."),
+    shift_ms: int = typer.Option(0, "--shift-ms", "-s", help="Shift timing in milliseconds (e.g. 1200 or -800)."),
+    from_fps: Optional[float] = typer.Option(None, "--from-fps", help="Original framerate (e.g. 23.976)."),
+    to_fps: Optional[float] = typer.Option(None, "--to-fps", help="Target framerate (e.g. 25.0)."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output path (overwrites in place with .bak if omitted)."),
+    no_backup: bool = typer.Option(False, "--no-backup", help="Skip .bak backup when overwriting."),
+) -> None:
+    """Shift subtitle timestamps or transform framerate."""
+    if shift_ms == 0 and not (from_fps and to_fps):
+        raise typer.BadParameter("Provide --shift-ms and/or both --from-fps and --to-fps.")
+    cfg = load_config()
+    raw = subtitle.read_bytes()
+    updated = shift_subtitle_timing(raw, shift_ms=shift_ms, from_fps=from_fps, to_fps=to_fps)
+    dest = _write_subtitle_tool_output(subtitle, updated, out, backup=cfg.backup_existing and not no_backup)
+    console.print(f"[green]Resynced subtitle saved to[/green] {dest}")
+
+
+@app.command()
+def clean(
+    subtitle: Path = typer.Argument(..., exists=True, dir_okay=False, help="Subtitle file to clean."),
+    strip_sdh: bool = typer.Option(False, "--strip-sdh", help="Remove [SDH] / (sound) tags."),
+    strip_ads: bool = typer.Option(True, "--strip-ads/--no-strip-ads", help="Remove promo/watermark cues."),
+    fix_overlaps: bool = typer.Option(True, "--fix-overlaps/--no-fix-overlaps", help="Trim overlapping timestamps."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output path (overwrites in place with .bak if omitted)."),
+    no_backup: bool = typer.Option(False, "--no-backup", help="Skip .bak backup when overwriting."),
+) -> None:
+    """Clean promo/watermark lines, SDH tags, and overlapping timestamps."""
+    cfg = load_config()
+    raw = subtitle.read_bytes()
+    cleaned, removed = clean_subtitle_text(
+        raw, strip_ads=strip_ads, strip_sdh=strip_sdh, fix_overlaps=fix_overlaps
+    )
+    dest = _write_subtitle_tool_output(subtitle, cleaned, out, backup=cfg.backup_existing and not no_backup)
+    console.print(f"[green]Cleaned subtitle saved to[/green] {dest} (removed {removed} cue(s))")
+
+
+@app.command()
+def convert(
+    subtitle: Path = typer.Argument(..., exists=True, dir_okay=False, help="Source subtitle file."),
+    to: str = typer.Option("srt", "--to", help="Target format: srt, ass, ssa, or vtt."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output file path."),
+) -> None:
+    """Convert subtitle files between SRT, ASS, SSA, and VTT."""
+    fmt = to.lstrip(".").lower()
+    if fmt not in {"srt", "ass", "ssa", "vtt"}:
+        raise typer.BadParameter("Supported formats: srt, ass, ssa, vtt")
+    dest = out or subtitle.with_suffix(f".{fmt}")
+    converted = convert_subtitle_format(subtitle.read_bytes(), fmt)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(converted)
+    console.print(f"[green]Converted subtitle saved to[/green] {dest}")
+
+
+@app.command()
+def merge(
+    top: Path = typer.Argument(..., exists=True, dir_okay=False, help="Primary subtitle (top lines)."),
+    bottom: Path = typer.Argument(..., exists=True, dir_okay=False, help="Secondary subtitle (bottom lines)."),
+    tolerance_ms: int = typer.Option(750, "--tolerance-ms", help="Max start-time gap to pair cues."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output bilingual .srt path."),
+) -> None:
+    """Merge two subtitle files into a bilingual .srt."""
+    dest = out or top.with_name(f"{top.stem}.bilingual.srt")
+    merged = merge_bilingual_subtitles(top.read_bytes(), bottom.read_bytes(), tolerance_ms=tolerance_ms)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(merged)
+    console.print(f"[green]Merged bilingual subtitle saved to[/green] {dest}")
+
+
+@app.command()
+def mux(
+    video: Path = typer.Argument(..., exists=True, dir_okay=False, help="Video container (.mkv/.mp4)."),
+    subtitle: Path = typer.Argument(..., exists=True, dir_okay=False, help="External subtitle file to embed."),
+    lang: str = typer.Option("en", "--lang", "-l", help="Language code for the embedded track."),
+    title: str = typer.Option("", "--title", help="Optional track title."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output video path (defaults to *.subbed.<ext>)."),
+    replace: bool = typer.Option(False, "--replace", help="Replace original video (moves original to .bak)."),
+) -> None:
+    """Embed an external subtitle file into a video container via FFmpeg."""
+    try:
+        dest = mux_subtitle_into_video(
+            video, subtitle, language=lang, title=title, output_path=out, replace_original=replace
+        )
+        console.print(f"[green]Muxed subtitle into[/green] {dest}")
+    except Exception as exc:
+        console.print(f"[red]Mux failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("update-check")
+def update_check() -> None:
+    """Check GitHub Releases for a newer version of SubFetch."""
+    try:
+        info_dict = check_for_updates()
+    except Exception as exc:
+        console.print(f"[red]Update check failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    if info_dict["update_available"]:
+        console.print(
+            f"[bold green]Update available:[/bold green] v{info_dict['latest']} "
+            f"(current v{info_dict['current']}) -> {info_dict['url']}"
+        )
+    else:
+        console.print(f"[green]You are up to date[/green] (SubFetch v{info_dict['current']}).")
 
 
 @app.command()

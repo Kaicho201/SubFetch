@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal, Slot
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QIcon
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, Signal, Slot
+from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QSplitter,
     QStatusBar,
     QTabWidget,
@@ -41,10 +42,23 @@ from PySide6.QtWidgets import (
 
 from subfetch import __version__
 from subfetch.config import COMMON_LANGUAGES, load_config, normalize_lang_code, save_config
-from subfetch.engine import SubFetchEngine
-from subfetch.media import VIDEO_EXTENSIONS, has_ffmpeg
+from subfetch.engine import SubFetchEngine, check_for_updates
+from subfetch.media import (
+    VIDEO_EXTENSIONS,
+    backup_existing_file,
+    find_existing_subtitles,
+    has_ffmpeg,
+    mux_subtitle_into_video,
+)
 from subfetch.models import AppConfig, DownloadResult, EmbeddedTrack, MediaFile, SubtitleCandidate
 from subfetch.providers import PROVIDER_METADATA
+from subfetch.subtitles import (
+    clean_subtitle_text,
+    convert_subtitle_format,
+    format_subtitle_preview,
+    merge_bilingual_subtitles,
+    shift_subtitle_timing,
+)
 
 DARK_STYLESHEET = """
 QMainWindow, QDialog {
@@ -258,6 +272,14 @@ class SettingsDialog(QDialog):
         self.skip_existing_cb.setChecked(config.skip_existing)
         general_form.addRow("", self.skip_existing_cb)
 
+        self.backup_existing_cb = QCheckBox("Create .bak backup before overwriting an existing subtitle")
+        self.backup_existing_cb.setChecked(config.backup_existing)
+        general_form.addRow("", self.backup_existing_cb)
+
+        self.download_all_cb = QCheckBox("Download all preferred languages per video in Auto-Match")
+        self.download_all_cb.setChecked(config.download_all_languages)
+        general_form.addRow("", self.download_all_cb)
+
         self.prefer_embedded_cb = QCheckBox("Prefer extracting embedded subtitle tracks before searching online")
         self.prefer_embedded_cb.setChecked(config.prefer_embedded)
         general_form.addRow("", self.prefer_embedded_cb)
@@ -332,6 +354,8 @@ class SettingsDialog(QDialog):
             languages=langs,
             naming_mode=str(self.naming_combo.currentData()),
             skip_existing=self.skip_existing_cb.isChecked(),
+            backup_existing=self.backup_existing_cb.isChecked(),
+            download_all_languages=self.download_all_cb.isChecked(),
             hearing_impaired=str(self.hi_combo.currentData()),
             prefer_embedded=self.prefer_embedded_cb.isChecked(),
             enabled_providers=enabled or ["opensubtitles_v3"],
@@ -419,6 +443,10 @@ class MainWindow(QMainWindow):
         self.btn_auto_all.setObjectName("PrimaryBtn")
         self.btn_auto_all.clicked.connect(self._on_auto_match_all)
         tb_layout.addWidget(self.btn_auto_all)
+
+        self.btn_updates = QPushButton("Updates")
+        self.btn_updates.clicked.connect(self._on_check_updates)
+        tb_layout.addWidget(self.btn_updates)
 
         self.btn_settings = QPushButton("Settings...")
         self.btn_settings.clicked.connect(self._on_open_settings)
@@ -610,6 +638,106 @@ class MainWindow(QMainWindow):
         emb_layout.addLayout(emb_actions)
 
         self.tabs.addTab(emb_tab, "Embedded Tracks (0)")
+
+        # Tab 3: Subtitle Tools (Sync, Clean, Convert, Merge, Mux)
+        tools_tab = QWidget()
+        tools_layout = QVBoxLayout(tools_tab)
+        tools_layout.setContentsMargins(8, 8, 8, 8)
+        tools_layout.setSpacing(8)
+
+        file_row = QHBoxLayout()
+        file_row.addWidget(QLabel("Subtitle File:"))
+        self.tool_sub_combo = QComboBox()
+        self.tool_sub_combo.setMinimumWidth(260)
+        self.tool_sub_combo.currentIndexChanged.connect(self._on_tool_sub_changed)
+        file_row.addWidget(self.tool_sub_combo, 1)
+
+        self.btn_tool_browse = QPushButton("Browse...")
+        self.btn_tool_browse.clicked.connect(self._on_tool_browse)
+        file_row.addWidget(self.btn_tool_browse)
+
+        self.btn_tool_reload = QPushButton("Preview")
+        self.btn_tool_reload.clicked.connect(self._on_tool_reload_preview)
+        file_row.addWidget(self.btn_tool_reload)
+        tools_layout.addLayout(file_row)
+
+        # Timing & FPS Resync Row
+        sync_group = QGroupBox("Timing Shift && FPS Resync")
+        sync_row = QHBoxLayout(sync_group)
+        sync_row.addWidget(QLabel("Shift:"))
+        self.spin_shift_ms = QSpinBox()
+        self.spin_shift_ms.setRange(-600000, 600000)
+        self.spin_shift_ms.setSingleStep(100)
+        self.spin_shift_ms.setSuffix(" ms")
+        sync_row.addWidget(self.spin_shift_ms)
+
+        sync_row.addWidget(QLabel("From FPS:"))
+        self.combo_from_fps = QComboBox()
+        self.combo_from_fps.addItems(["Keep", "23.976", "24.000", "25.000", "29.970"])
+        sync_row.addWidget(self.combo_from_fps)
+
+        sync_row.addWidget(QLabel("To FPS:"))
+        self.combo_to_fps = QComboBox()
+        self.combo_to_fps.addItems(["Keep", "23.976", "24.000", "25.000", "29.970"])
+        sync_row.addWidget(self.combo_to_fps)
+
+        self.btn_sync_preview = QPushButton("Preview Sync")
+        self.btn_sync_preview.clicked.connect(lambda: self._on_apply_sync(save=False))
+        sync_row.addWidget(self.btn_sync_preview)
+
+        self.btn_sync_save = QPushButton("Save Resynced")
+        self.btn_sync_save.setObjectName("SuccessBtn")
+        self.btn_sync_save.clicked.connect(lambda: self._on_apply_sync(save=True))
+        sync_row.addWidget(self.btn_sync_save)
+        tools_layout.addWidget(sync_group)
+
+        # Clean, Convert, Merge & Mux Row
+        ops_group = QGroupBox("Clean, Convert, Bilingual Merge && Mux")
+        ops_layout = QVBoxLayout(ops_group)
+        clean_row = QHBoxLayout()
+        self.cb_strip_ads = QCheckBox("Strip Promo/Ads")
+        self.cb_strip_ads.setChecked(True)
+        clean_row.addWidget(self.cb_strip_ads)
+        self.cb_strip_sdh = QCheckBox("Strip [SDH]")
+        clean_row.addWidget(self.cb_strip_sdh)
+        self.cb_fix_overlaps = QCheckBox("Fix Overlaps")
+        self.cb_fix_overlaps.setChecked(True)
+        clean_row.addWidget(self.cb_fix_overlaps)
+
+        self.btn_clean_save = QPushButton("Clean && Save")
+        self.btn_clean_save.clicked.connect(self._on_clean_subtitle)
+        clean_row.addWidget(self.btn_clean_save)
+        clean_row.addStretch(1)
+
+        self.combo_convert_fmt = QComboBox()
+        self.combo_convert_fmt.addItems(["srt", "ass", "vtt"])
+        clean_row.addWidget(self.combo_convert_fmt)
+        self.btn_convert = QPushButton("Convert Copy")
+        self.btn_convert.clicked.connect(self._on_convert_subtitle)
+        clean_row.addWidget(self.btn_convert)
+        ops_layout.addLayout(clean_row)
+
+        extra_row = QHBoxLayout()
+        self.btn_merge_bilingual = QPushButton("Merge Bilingual...")
+        self.btn_merge_bilingual.clicked.connect(self._on_merge_bilingual)
+        extra_row.addWidget(self.btn_merge_bilingual)
+
+        self.btn_mux_video = QPushButton("Mux Into Selected Video (.subbed)")
+        self.btn_mux_video.setObjectName("PrimaryBtn")
+        self.btn_mux_video.clicked.connect(self._on_mux_subtitle)
+        extra_row.addWidget(self.btn_mux_video)
+        extra_row.addStretch(1)
+        ops_layout.addLayout(extra_row)
+        tools_layout.addWidget(ops_group)
+
+        self.tool_preview_box = QPlainTextEdit()
+        self.tool_preview_box.setReadOnly(True)
+        self.tool_preview_box.setAcceptDrops(False)
+        self.tool_preview_box.setFont(QFont("Consolas", 9))
+        self.tool_preview_box.setPlaceholderText("Select an existing subtitle file (or Browse...) to inspect, resync, clean, convert, merge, or mux...")
+        tools_layout.addWidget(self.tool_preview_box, 1)
+
+        self.tabs.addTab(tools_tab, "Subtitle Tools")
         right_layout.addWidget(self.tabs, 1)
 
         splitter.addWidget(right_card)
@@ -844,6 +972,8 @@ class MainWindow(QMainWindow):
         self.preview_box.clear()
         self.tabs.setTabText(0, "Online Candidates (0)")
         self.tabs.setTabText(1, "Embedded Tracks (0)")
+        self.tool_sub_combo.clear()
+        self.tool_preview_box.clear()
         self.btn_preview.setEnabled(False)
         self.btn_download.setEnabled(False)
         self.btn_extract_srt.setEnabled(False)
@@ -881,6 +1011,7 @@ class MainWindow(QMainWindow):
         cached = self.candidates_cache.get(media.path, [])
         self._populate_candidates(cached)
         self._populate_embedded_tracks(media)
+        self._populate_tool_subtitles(media)
 
     def _populate_candidates(self, candidates: list[SubtitleCandidate]) -> None:
         self.current_candidates = candidates
@@ -1179,6 +1310,199 @@ class MainWindow(QMainWindow):
             self._sync_lang_combo()
             self._append_log("Settings saved.")
             self.status_bar.showMessage("Configuration updated.")
+
+    def _on_check_updates(self) -> None:
+        def _check() -> dict[str, object]:
+            return check_for_updates()
+
+        def _done(info: dict[str, object]) -> None:
+            if info.get("update_available"):
+                ans = QMessageBox.question(
+                    self,
+                    "Update Available",
+                    f"SubFetch v{info['latest']} is available (you are running v{info['current']}).\n\n"
+                    "Open the GitHub Releases page now?",
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    QDesktopServices.openUrl(QUrl(str(info["url"])))
+            else:
+                QMessageBox.information(
+                    self,
+                    "Up to Date",
+                    f"You are running the latest version (SubFetch v{info['current']}).",
+                )
+
+        self._run_async(_check, _done, "Checking GitHub for updates...")
+
+    # --- Subtitle Tools Tab ---
+    def _populate_tool_subtitles(self, media: MediaFile) -> None:
+        self.tool_sub_combo.blockSignals(True)
+        self.tool_sub_combo.clear()
+        for sub_path in media.existing_subtitles:
+            self.tool_sub_combo.addItem(sub_path.name, str(sub_path))
+        self.tool_sub_combo.blockSignals(False)
+        if media.existing_subtitles:
+            self.tool_sub_combo.setCurrentIndex(0)
+            self._on_tool_reload_preview()
+        else:
+            self.tool_preview_box.clear()
+
+    def _current_tool_subtitle(self) -> Path | None:
+        data = self.tool_sub_combo.currentData()
+        if data:
+            p = Path(str(data))
+            if p.exists():
+                return p
+        return None
+
+    def _on_tool_sub_changed(self) -> None:
+        self._on_tool_reload_preview()
+
+    def _on_tool_browse(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Subtitle File",
+            "",
+            "Subtitle Files (*.srt *.ass *.ssa *.vtt);;All Files (*.*)",
+        )
+        if not path_str:
+            return
+        p = Path(path_str)
+        existing_idx = self.tool_sub_combo.findData(str(p))
+        if existing_idx < 0:
+            self.tool_sub_combo.addItem(p.name, str(p))
+            existing_idx = self.tool_sub_combo.count() - 1
+        self.tool_sub_combo.setCurrentIndex(existing_idx)
+        self._on_tool_reload_preview()
+
+    def _on_tool_reload_preview(self) -> None:
+        sub = self._current_tool_subtitle()
+        if sub is None:
+            self.tool_preview_box.clear()
+            return
+        try:
+            self.tool_preview_box.setPlainText(format_subtitle_preview(sub.read_bytes(), max_cues=24))
+        except Exception as exc:
+            self.tool_preview_box.setPlainText(f"Could not read subtitle: {exc}")
+
+    def _parse_optional_fps(self, combo: QComboBox) -> float | None:
+        val = combo.currentText().strip()
+        if val == "Keep":
+            return None
+        try:
+            return float(val)
+        except ValueError:
+            return None
+
+    def _save_tool_bytes(self, target: Path, content: bytes) -> None:
+        if self.config.backup_existing and target.exists():
+            backup_existing_file(target)
+        target.write_bytes(content)
+        media = self._selected_media()
+        if media is not None:
+            media.existing_subtitles = find_existing_subtitles(media.path)
+            self._refresh_media_table()
+
+    def _on_apply_sync(self, *, save: bool) -> None:
+        sub = self._current_tool_subtitle()
+        if sub is None:
+            QMessageBox.information(self, "No Subtitle Selected", "Select or browse for a subtitle file first.")
+            return
+        shift_ms = self.spin_shift_ms.value()
+        from_fps = self._parse_optional_fps(self.combo_from_fps)
+        to_fps = self._parse_optional_fps(self.combo_to_fps)
+        if shift_ms == 0 and not (from_fps and to_fps):
+            QMessageBox.information(self, "Nothing to Shift", "Set a non-zero millisecond shift or both From/To FPS.")
+            return
+        try:
+            updated = shift_subtitle_timing(sub.read_bytes(), shift_ms=shift_ms, from_fps=from_fps, to_fps=to_fps)
+            self.tool_preview_box.setPlainText(format_subtitle_preview(updated, max_cues=24))
+            if save:
+                self._save_tool_bytes(sub, updated)
+                self._append_log(f"[SYNC] Updated {sub.name} (shift={shift_ms}ms)")
+                self.status_bar.showMessage(f"Saved resynced subtitle: {sub.name}")
+            else:
+                self.status_bar.showMessage("Showing resync preview (not saved yet).")
+        except Exception as exc:
+            QMessageBox.warning(self, "Sync Failed", str(exc))
+
+    def _on_clean_subtitle(self) -> None:
+        sub = self._current_tool_subtitle()
+        if sub is None:
+            QMessageBox.information(self, "No Subtitle Selected", "Select or browse for a subtitle file first.")
+            return
+        try:
+            cleaned, removed = clean_subtitle_text(
+                sub.read_bytes(),
+                strip_ads=self.cb_strip_ads.isChecked(),
+                strip_sdh=self.cb_strip_sdh.isChecked(),
+                fix_overlaps=self.cb_fix_overlaps.isChecked(),
+            )
+            self._save_tool_bytes(sub, cleaned)
+            self.tool_preview_box.setPlainText(format_subtitle_preview(cleaned, max_cues=24))
+            self._append_log(f"[CLEAN] {sub.name}: removed {removed} cue(s)")
+            self.status_bar.showMessage(f"Cleaned {sub.name} (removed {removed} cue(s)).")
+        except Exception as exc:
+            QMessageBox.warning(self, "Clean Failed", str(exc))
+
+    def _on_convert_subtitle(self) -> None:
+        sub = self._current_tool_subtitle()
+        if sub is None:
+            QMessageBox.information(self, "No Subtitle Selected", "Select or browse for a subtitle file first.")
+            return
+        fmt = self.combo_convert_fmt.currentText().strip()
+        try:
+            converted = convert_subtitle_format(sub.read_bytes(), fmt)
+            dest = sub.with_suffix(f".{fmt}")
+            if dest == sub:
+                dest = sub.with_name(f"{sub.stem}.converted.{fmt}")
+            self._save_tool_bytes(dest, converted)
+            self._append_log(f"[CONVERT] Saved {dest.name}")
+            self.status_bar.showMessage(f"Converted to {dest.name}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Convert Failed", str(exc))
+
+    def _on_merge_bilingual(self) -> None:
+        top_sub = self._current_tool_subtitle()
+        if top_sub is None:
+            QMessageBox.information(self, "No Subtitle Selected", "Select or browse for the primary (top) subtitle first.")
+            return
+        second_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Secondary (Bottom) Subtitle File",
+            str(top_sub.parent),
+            "Subtitle Files (*.srt *.ass *.ssa *.vtt);;All Files (*.*)",
+        )
+        if not second_str:
+            return
+        try:
+            merged = merge_bilingual_subtitles(top_sub.read_bytes(), Path(second_str).read_bytes())
+            dest = top_sub.with_name(f"{top_sub.stem}.bilingual.srt")
+            self._save_tool_bytes(dest, merged)
+            self.tool_preview_box.setPlainText(format_subtitle_preview(merged, max_cues=24))
+            self._append_log(f"[MERGE] Saved {dest.name}")
+            self.status_bar.showMessage(f"Created bilingual subtitle: {dest.name}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Merge Failed", str(exc))
+
+    def _on_mux_subtitle(self) -> None:
+        media = self._selected_media()
+        sub = self._current_tool_subtitle()
+        if media is None or sub is None:
+            QMessageBox.information(self, "Selection Required", "Select a video in the queue and a subtitle file.")
+            return
+        langs = self._active_languages()
+        lang = langs[0] if langs else "en"
+
+        def _mux() -> Path:
+            return mux_subtitle_into_video(media.path, sub, language=lang)
+
+        def _done(dest: Path) -> None:
+            self._append_log(f"[MUX] Embedded {sub.name} into {dest.name}")
+            self.status_bar.showMessage(f"Muxed video saved: {dest.name}")
+            QMessageBox.information(self, "Mux Complete", f"Saved muxed video:\n{dest}")
+
+        self._run_async(_mux, _done, f"Muxing {sub.name} into {media.path.name}...")
 
 
 def _resolve_icon_path() -> Path | None:

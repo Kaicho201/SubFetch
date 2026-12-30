@@ -2,9 +2,16 @@
 .SYNOPSIS
 Builds the lightweight online-bootstrapping Windows Setup EXE (SubFetch-Setup-0.1.0-light.exe).
 #>
+param(
+    [string]$OutputDir = "D:\Subfetch"
+)
+
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
+
+$VerMatch = [regex]::Match((Get-Content (Join-Path $Root "pyproject.toml") -Raw), 'version\s*=\s*"([^"]+)"')
+$AppVersion = if ($VerMatch.Success) { $VerMatch.Groups[1].Value } else { "0.2.0" }
 
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
 if (-not (Test-Path $Python)) {
@@ -42,12 +49,12 @@ if (-not $Iscc) {
     throw "Inno Setup 6 (ISCC.exe) not found."
 }
 
-New-Item -ItemType Directory -Force -Path "D:\Subfetch" | Out-Null
+New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-Write-Host "==> Compiling lightweight Windows Setup EXE..." -ForegroundColor Cyan
-& $Iscc (Join-Path $Root "packaging\subfetch-light.iss")
+Write-Host "==> Compiling lightweight Windows Setup EXE (v$AppVersion)..." -ForegroundColor Cyan
+& $Iscc "/DMyAppVersion=$AppVersion" "/O$OutputDir" (Join-Path $Root "packaging\subfetch-light.iss")
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
 
-$OutFile = "D:\Subfetch\SubFetch-Setup-0.1.0-light.exe"
+$OutFile = Join-Path $OutputDir "SubFetch-Setup-$AppVersion-light.exe"
 $SizeMB = [math]::Round((Get-Item $OutFile).Length / 1MB, 2)
 Write-Host "==> Light installer ready: $OutFile ($SizeMB MB)" -ForegroundColor Green

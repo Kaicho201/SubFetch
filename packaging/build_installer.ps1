@@ -7,13 +7,17 @@ param(
     [switch]$SkipInstaller,
     [switch]$NoBundledFfmpeg,
     [switch]$UseSystemFfmpeg,
-    [string]$VenvPath = ""
+    [string]$VenvPath = "",
+    [string]$OutputDir = "D:\Subfetch"
 )
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
+
+$VerMatch = [regex]::Match((Get-Content (Join-Path $Root "pyproject.toml") -Raw), 'version\s*=\s*"([^"]+)"')
+$AppVersion = if ($VerMatch.Success) { $VerMatch.Groups[1].Value } else { "0.2.0" }
 
 $ResolvedVenv = if ($VenvPath) { $VenvPath } else { Join-Path $Root ".venv" }
 $Python = Join-Path $ResolvedVenv "Scripts\python.exe"
@@ -100,12 +104,12 @@ if (-not $Iscc) {
     throw "Inno Setup 6 (ISCC.exe) not found. Install JRSoftware.InnoSetup and re-run."
 }
 
-New-Item -ItemType Directory -Force -Path "D:\Subfetch" | Out-Null
-Write-Host "==> Compiling Windows Setup EXE with Inno Setup..." -ForegroundColor Cyan
-& $Iscc (Join-Path $Root "packaging\subfetch.iss")
+New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+Write-Host "==> Compiling Windows Setup EXE with Inno Setup (v$AppVersion)..." -ForegroundColor Cyan
+& $Iscc "/DMyAppVersion=$AppVersion" "/O$OutputDir" (Join-Path $Root "packaging\subfetch.iss")
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
 
-$InstallerExe = "D:\Subfetch\SubFetch-Setup-0.1.0.exe"
+$InstallerExe = Join-Path $OutputDir "SubFetch-Setup-$AppVersion.exe"
 $SizeMB = [math]::Round((Get-Item $InstallerExe).Length / 1MB, 2)
 Write-Host "==> Build complete!" -ForegroundColor Green
 Write-Host "    Portable Folder : $DistAppDir"

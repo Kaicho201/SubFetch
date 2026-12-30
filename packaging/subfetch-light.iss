@@ -1,6 +1,8 @@
 ; Light Web/Bootstrapper Inno Setup script for SubFetch with multi-source redundancy & recovery guidance
 #define MyAppName "SubFetch"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.2.0"
+#endif
 #define MyAppPublisher "SubFetch"
 #define MyAppExeName "SubFetch.exe"
 

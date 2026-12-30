@@ -15,6 +15,14 @@ from subfetch.media import SUBTITLE_EXTENSIONS
 from subfetch.models import AppConfig, MediaFile, SubtitleCandidate
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_AD_PATTERNS = (
+    re.compile(r"(opensubtitles\.(org|com)|subscene\.com|yifysubtitles|addic7ed\.com|podnapisi\.net)", re.I),
+    re.compile(r"(advertise your product|support us and become vip|api\.opensubtitles)", re.I),
+    re.compile(r"(synced\s*&?\s*corrected by|subtitles by\s+\w+|captions by\s+\w+)", re.I),
+    re.compile(r"(download.*subtitles.*free|osdb\.link)", re.I),
+)
+_SDH_BRACKETS_RE = re.compile(r"(\[[^\]]*\]|\([^)]*\)|♪[^♪]*♪)")
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
 
 def _norm_token(value: str | None) -> str:
@@ -234,3 +242,145 @@ def score_candidate(
     candidate.confidence_pct = clamped
     candidate.matches = reasons
     return candidate
+
+
+def _detect_format_from_text(text: str, default: str = "srt") -> str:
+    head = text.lstrip()[:128]
+    if head.startswith("[Script Info]"):
+        return "ass"
+    if head.startswith("WEBVTT"):
+        return "vtt"
+    return default
+
+
+def _parse_ssa(raw_or_text: bytes | str) -> tuple[pysubs2.SSAFile, str]:
+    text = decode_subtitle_bytes(raw_or_text)[0] if isinstance(raw_or_text, bytes) else raw_or_text
+    fmt = _detect_format_from_text(text, default="srt")
+    subs = pysubs2.SSAFile.from_string(text)
+    return subs, fmt
+
+
+def _serialize_ssa(subs: pysubs2.SSAFile, fmt: str) -> bytes:
+    clean_fmt = fmt.lstrip(".").lower()
+    if clean_fmt not in {"srt", "ass", "ssa", "vtt"}:
+        raise ValueError(f"Unsupported subtitle output format: {fmt}")
+    rendered = subs.to_string(clean_fmt).replace("\r\n", "\n").replace("\r", "\n")
+    return rendered.encode("utf-8")
+
+
+def shift_subtitle_timing(
+    raw_or_text: bytes | str,
+    *,
+    shift_ms: int = 0,
+    from_fps: float | None = None,
+    to_fps: float | None = None,
+    output_format: str | None = None,
+) -> bytes:
+    """Shift subtitle timestamps and/or transform framerate, returning UTF-8 bytes."""
+    subs, detected_fmt = _parse_ssa(raw_or_text)
+    if from_fps and to_fps and from_fps > 0 and to_fps > 0 and abs(from_fps - to_fps) > 1e-6:
+        subs.transform_framerate(from_fps, to_fps)
+    if shift_ms:
+        subs.shift(ms=shift_ms)
+    for event in subs:
+        if event.start < 0:
+            event.start = 0
+        if event.end < event.start:
+            event.end = event.start
+    return _serialize_ssa(subs, output_format or detected_fmt)
+
+
+def clean_subtitle_text(
+    raw_or_text: bytes | str,
+    *,
+    strip_ads: bool = True,
+    strip_sdh: bool = False,
+    fix_overlaps: bool = True,
+    output_format: str | None = None,
+) -> tuple[bytes, int]:
+    """Remove promo/watermark cues and optional SDH tags, and trim overlapping timestamps."""
+    subs, detected_fmt = _parse_ssa(raw_or_text)
+    kept_events: list[pysubs2.SSAEvent] = []
+    removed = 0
+
+    for event in subs:
+        if event.is_comment:
+            continue
+        plain = event.plaintext.strip()
+        if not plain:
+            removed += 1
+            continue
+        if strip_ads and any(pat.search(plain) for pat in _AD_PATTERNS):
+            removed += 1
+            continue
+        if strip_sdh:
+            cleaned_lines: list[str] = []
+            for line in event.text.split("\\N"):
+                stripped = _SDH_BRACKETS_RE.sub("", line)
+                stripped = _MULTI_SPACE_RE.sub(" ", stripped).strip(" -:\t")
+                if stripped:
+                    cleaned_lines.append(stripped)
+            if not cleaned_lines:
+                removed += 1
+                continue
+            event.text = "\\N".join(cleaned_lines)
+        kept_events.append(event)
+
+    subs.events = kept_events
+    if fix_overlaps and len(subs.events) > 1:
+        subs.sort()
+        for prev, curr in zip(subs.events, subs.events[1:]):
+            if prev.end > curr.start:
+                prev.end = max(prev.start, curr.start - 10)
+
+    return _serialize_ssa(subs, output_format or detected_fmt), removed
+
+
+def convert_subtitle_format(raw_or_text: bytes | str, target_format: str) -> bytes:
+    """Convert subtitle content cleanly between srt, ass, ssa, and vtt."""
+    subs, _ = _parse_ssa(raw_or_text)
+    return _serialize_ssa(subs, target_format)
+
+
+def merge_bilingual_subtitles(
+    top_raw_or_text: bytes | str,
+    bottom_raw_or_text: bytes | str,
+    *,
+    tolerance_ms: int = 750,
+    output_format: str = "srt",
+) -> bytes:
+    """Merge two subtitle tracks (primary/top + secondary/bottom) into one bilingual file."""
+    top_subs, _ = _parse_ssa(top_raw_or_text)
+    bottom_subs, _ = _parse_ssa(bottom_raw_or_text)
+
+    top_events = [e for e in top_subs if not e.is_comment and e.plaintext.strip()]
+    bottom_events = [e for e in bottom_subs if not e.is_comment and e.plaintext.strip()]
+    top_events.sort(key=lambda e: (e.start, e.end))
+    bottom_events.sort(key=lambda e: (e.start, e.end))
+
+    used_bottom: set[int] = set()
+    merged = pysubs2.SSAFile()
+
+    for top_ev in top_events:
+        matched_texts: list[str] = []
+        end_bound = top_ev.end
+        for b_idx, bot_ev in enumerate(bottom_events):
+            if b_idx in used_bottom:
+                continue
+            overlaps = bot_ev.start <= top_ev.end and bot_ev.end >= top_ev.start
+            nearby = abs(bot_ev.start - top_ev.start) <= tolerance_ms
+            if overlaps or nearby:
+                used_bottom.add(b_idx)
+                matched_texts.append(bot_ev.plaintext.strip())
+                end_bound = max(end_bound, bot_ev.end)
+
+        combined_lines = [top_ev.plaintext.strip(), *matched_texts]
+        text_joined = "\\N".join(line for line in combined_lines if line)
+        merged.append(pysubs2.SSAEvent(start=top_ev.start, end=end_bound, text=text_joined))
+
+    for b_idx, bot_ev in enumerate(bottom_events):
+        if b_idx not in used_bottom:
+            merged.append(pysubs2.SSAEvent(start=bot_ev.start, end=bot_ev.end, text=bot_ev.plaintext.strip()))
+
+    merged.sort()
+    return _serialize_ssa(merged, output_format)

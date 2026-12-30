@@ -13,7 +13,7 @@ from typing import Iterable
 
 from guessit import guessit
 
-from subfetch.config import normalize_lang_code
+from subfetch.config import normalize_lang_code, to_alpha3
 from subfetch.models import AppConfig, EmbeddedTrack, MediaFile
 
 VIDEO_EXTENSIONS = {
@@ -330,6 +330,32 @@ def scan_media_paths(
     return [analyze_media_file(path, probe=probe) for path in discovered]
 
 
+def backup_existing_file(path: Path) -> Path | None:
+    """Create a `.bak` copy next to `path` if it already exists."""
+    if not path.exists() or not path.is_file():
+        return None
+    backup = path.with_name(f"{path.name}.bak")
+    shutil.copy2(path, backup)
+    return backup
+
+
+def find_subtitles_for_language(existing: list[Path], video_stem: str, language: str) -> list[Path]:
+    """Filter existing subtitle paths matching a target language (or language-agnostic `<stem>.srt`)."""
+    norm_lang = normalize_lang_code(language)
+    alpha3 = to_alpha3(norm_lang)
+    stem_lower = video_stem.lower()
+    matched: list[Path] = []
+    for sub in existing:
+        remainder = sub.stem.lower()[len(stem_lower) :]
+        tokens = [tok for tok in remainder.replace("_", ".").replace("-", ".").split(".") if tok]
+        if not tokens:
+            matched.append(sub)
+            continue
+        if norm_lang in tokens or alpha3 in tokens:
+            matched.append(sub)
+    return matched
+
+
 def resolve_subtitle_output_path(
     video_path: Path,
     language: str,
@@ -337,12 +363,13 @@ def resolve_subtitle_output_path(
     extension: str = ".srt",
     forced: bool = False,
     hearing_impaired: bool = False,
+    force_lang_suffix: bool = False,
 ) -> Path:
     """Compute the destination subtitle path next to the media file."""
     ext = extension if extension.startswith(".") else f".{extension}"
     norm_lang = normalize_lang_code(language)
     suffix_parts: list[str] = []
-    if config.naming_mode == "video_lang" and norm_lang and norm_lang != "und":
+    if (config.naming_mode == "video_lang" or force_lang_suffix) and norm_lang and norm_lang != "und":
         suffix_parts.append(norm_lang)
     if forced:
         suffix_parts.append("forced")
@@ -382,6 +409,8 @@ def extract_embedded_track(
         forced=track.is_forced,
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if cfg.backup_existing:
+        backup_existing_file(dest)
 
     cmd = [
         ffmpeg_bin,
@@ -409,3 +438,91 @@ def extract_embedded_track(
         err = proc.stderr.strip() or f"FFmpeg exited with code {proc.returncode}"
         raise RuntimeError(f"Failed to extract embedded track #{track.subtitle_index + 1}: {err}")
     return dest
+
+
+def mux_subtitle_into_video(
+    video_path: Path,
+    subtitle_path: Path,
+    *,
+    language: str = "und",
+    title: str = "",
+    output_path: Path | None = None,
+    replace_original: bool = False,
+) -> Path:
+    """Mux an external subtitle file into a video container via FFmpeg without re-encoding video/audio."""
+    ffmpeg_bin = _find_tool_binary("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("FFmpeg was not found in PATH or bundled tools. Install FFmpeg to mux subtitles.")
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+    if not subtitle_path.exists():
+        raise FileNotFoundError(f"Subtitle file not found: {subtitle_path}")
+
+    _, existing_tracks = probe_media(video_path)
+    new_sub_idx = len(existing_tracks)
+
+    container = (output_path.suffix if output_path else video_path.suffix).lower()
+    if container in {".mp4", ".m4v", ".mov"}:
+        sub_codec = "mov_text"
+    elif container == ".webm":
+        sub_codec = "webvtt"
+    else:
+        sub_codec = "srt"
+
+    if replace_original:
+        target = video_path
+        temp_out = video_path.with_name(f"{video_path.stem}.subfetch_mux_tmp{video_path.suffix}")
+    else:
+        target = output_path or video_path.with_name(f"{video_path.stem}.subbed{video_path.suffix}")
+        temp_out = target
+
+    temp_out.parent.mkdir(parents=True, exist_ok=True)
+    alpha3 = to_alpha3(language)
+
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(video_path),
+        "-i",
+        str(subtitle_path),
+        "-map",
+        "0",
+        "-map",
+        "1:0",
+        "-c",
+        "copy",
+        f"-c:s:{new_sub_idx}",
+        sub_codec,
+    ]
+    if alpha3 and alpha3 != "und":
+        cmd.extend([f"-metadata:s:s:{new_sub_idx}", f"language={alpha3}"])
+    if title.strip():
+        cmd.extend([f"-metadata:s:s:{new_sub_idx}", f"title={title.strip()}"])
+    cmd.append(str(temp_out))
+
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        creationflags=creationflags,
+    )
+    if proc.returncode != 0 or not temp_out.exists() or temp_out.stat().st_size == 0:
+        if replace_original and temp_out.exists():
+            temp_out.unlink(missing_ok=True)
+        err = proc.stderr.strip() or f"FFmpeg exited with code {proc.returncode}"
+        raise RuntimeError(f"Failed to mux subtitle into video: {err}")
+
+    if replace_original:
+        backup = video_path.with_name(f"{video_path.name}.bak")
+        if backup.exists():
+            backup.unlink()
+        video_path.replace(backup)
+        temp_out.replace(target)
+    return target

@@ -78,6 +78,8 @@ def load_config() -> AppConfig:
         languages=list(raw.get("languages") or defaults.languages),
         naming_mode=str(raw.get("naming_mode") or defaults.naming_mode),
         skip_existing=bool(raw.get("skip_existing", defaults.skip_existing)),
+        backup_existing=bool(raw.get("backup_existing", defaults.backup_existing)),
+        download_all_languages=bool(raw.get("download_all_languages", defaults.download_all_languages)),
         hearing_impaired=str(raw.get("hearing_impaired") or defaults.hearing_impaired),
         prefer_embedded=bool(raw.get("prefer_embedded", defaults.prefer_embedded)),
         enabled_providers=list(raw.get("enabled_providers") or defaults.enabled_providers),

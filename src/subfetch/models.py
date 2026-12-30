@@ -122,6 +122,7 @@ class DownloadResult:
     provider: str | None = None
     language: str | None = None
     message: str = ""
+    saved_paths: list[Path] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -131,6 +132,8 @@ class AppConfig:
     languages: list[str] = field(default_factory=lambda: ["en"])
     naming_mode: str = "video_lang"  # "video_lang" (movie.en.srt) | "video_only" (movie.srt)
     skip_existing: bool = True
+    backup_existing: bool = True
+    download_all_languages: bool = False
     hearing_impaired: str = "include"  # "include" | "exclude" | "only"
     prefer_embedded: bool = False
     enabled_providers: list[str] = field(

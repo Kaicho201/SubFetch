@@ -9,10 +9,13 @@ from typing import Callable, Iterable
 
 import requests
 
+from subfetch import __version__
 from subfetch.config import load_config, normalize_lang_code
 from subfetch.media import (
+    backup_existing_file,
     extract_embedded_track,
     find_existing_subtitles,
+    find_subtitles_for_language,
     resolve_subtitle_output_path,
     scan_media_paths,
 )
@@ -164,6 +167,7 @@ class SubFetchEngine:
         media: MediaFile,
         candidate: SubtitleCandidate,
         output_path: Path | None = None,
+        force_lang_suffix: bool = False,
     ) -> DownloadResult:
         """Download a specific subtitle candidate and save it next to the media file."""
         try:
@@ -177,8 +181,11 @@ class SubFetchEngine:
                 extension=ext,
                 forced=candidate.forced,
                 hearing_impaired=candidate.hearing_impaired and self.config.naming_mode == "video_lang",
+                force_lang_suffix=force_lang_suffix,
             )
             dest.parent.mkdir(parents=True, exist_ok=True)
+            if self.config.backup_existing:
+                backup_existing_file(dest)
             dest.write_bytes(content)
             media.existing_subtitles = find_existing_subtitles(media.path)
             return DownloadResult(
@@ -189,6 +196,7 @@ class SubFetchEngine:
                 provider=candidate.provider,
                 language=candidate.language,
                 message=f"Downloaded from {candidate.provider} ({candidate.confidence_pct}% match)",
+                saved_paths=[dest],
             )
         except Exception as exc:
             return DownloadResult(
@@ -259,15 +267,120 @@ class SubFetchEngine:
             return None
         return best
 
+    def _auto_process_multi_lang(
+        self,
+        media: MediaFile,
+        langs: list[str],
+        overwrite: bool,
+        fallback_to_embedded: bool,
+    ) -> DownloadResult:
+        missing_langs: list[str] = []
+        skipped_langs: list[str] = []
+        for lang in langs:
+            if self.config.skip_existing and not overwrite and find_subtitles_for_language(media.existing_subtitles, media.path.stem, lang):
+                skipped_langs.append(lang)
+            else:
+                missing_langs.append(lang)
+
+        if not missing_langs:
+            return DownloadResult(
+                media_path=media.path,
+                subtitle_path=media.existing_subtitles[0] if media.existing_subtitles else None,
+                success=True,
+                source_kind="skipped",
+                message=f"Skipped — already has {', '.join(skipped_langs)}",
+            )
+
+        saved: list[Path] = []
+        done_langs: list[str] = []
+        providers_used: list[str] = []
+        still_needed: list[str] = list(missing_langs)
+
+        if self.config.prefer_embedded:
+            for lang in list(still_needed):
+                track = self._pick_best_embedded_track(media, [lang])
+                if track is not None:
+                    dest_override = resolve_subtitle_output_path(
+                        media.path, lang, self.config, extension=".srt" if track.is_text_based else track.target_extension,
+                        forced=track.is_forced, force_lang_suffix=len(langs) > 1,
+                    )
+                    res = self.extract_track(media, track, output_path=dest_override)
+                    if res.success and res.subtitle_path:
+                        saved.append(res.subtitle_path)
+                        done_langs.append(lang)
+                        providers_used.append("ffmpeg")
+                        still_needed.remove(lang)
+
+        warnings: list[str] = []
+        if still_needed:
+            candidates, warnings = self.search_subtitles(media, languages=still_needed)
+            for lang in list(still_needed):
+                lang_cands = [c for c in candidates if c.language == lang]
+                for cand in lang_cands[:3]:
+                    res = self.download_candidate(media, cand, force_lang_suffix=len(langs) > 1)
+                    if res.success and res.subtitle_path:
+                        saved.append(res.subtitle_path)
+                        done_langs.append(lang)
+                        if cand.provider not in providers_used:
+                            providers_used.append(cand.provider)
+                        still_needed.remove(lang)
+                        break
+
+        if still_needed and fallback_to_embedded and not self.config.prefer_embedded:
+            for lang in list(still_needed):
+                track = self._pick_best_embedded_track(media, [lang])
+                if track is not None:
+                    dest_override = resolve_subtitle_output_path(
+                        media.path, lang, self.config, extension=".srt" if track.is_text_based else track.target_extension,
+                        forced=track.is_forced, force_lang_suffix=len(langs) > 1,
+                    )
+                    res = self.extract_track(media, track, output_path=dest_override)
+                    if res.success and res.subtitle_path:
+                        saved.append(res.subtitle_path)
+                        done_langs.append(lang)
+                        if "ffmpeg" not in providers_used:
+                            providers_used.append("ffmpeg")
+                        still_needed.remove(lang)
+
+        if saved:
+            msg_parts = [f"Saved {', '.join(done_langs)}"]
+            if skipped_langs:
+                msg_parts.append(f"skipped {', '.join(skipped_langs)}")
+            if still_needed:
+                msg_parts.append(f"missing {', '.join(still_needed)}")
+            return DownloadResult(
+                media_path=media.path,
+                subtitle_path=saved[0],
+                success=True,
+                source_kind="online" if any(p != "ffmpeg" for p in providers_used) else "embedded",
+                provider=", ".join(providers_used),
+                language=",".join(done_langs),
+                message="; ".join(msg_parts),
+                saved_paths=saved,
+            )
+
+        warn_detail = f" ({'; '.join(warnings)})" if warnings else ""
+        return DownloadResult(
+            media_path=media.path,
+            subtitle_path=None,
+            success=False,
+            source_kind="error",
+            message=f"No matching subtitles found for {', '.join(missing_langs)}{warn_detail}",
+        )
+
     def auto_process(
         self,
         media: MediaFile,
         languages: list[str] | None = None,
         overwrite: bool = False,
         fallback_to_embedded: bool = True,
+        all_languages: bool | None = None,
     ) -> DownloadResult:
         """Automatically skip existing, download best online match, or extract embedded track."""
         langs = [normalize_lang_code(l) for l in (languages or self.config.languages) if l] or ["en"]
+        use_all = self.config.download_all_languages if all_languages is None else all_languages
+        if use_all and len(langs) > 1:
+            return self._auto_process_multi_lang(media, langs, overwrite, fallback_to_embedded)
 
         if self.config.skip_existing and not overwrite and media.has_subtitles:
             existing_names = ", ".join(p.name for p in media.existing_subtitles[:2])
@@ -332,3 +445,40 @@ class SubFetchEngine:
             if progress_cb is not None:
                 progress_cb(idx, total, res)
         return results
+
+
+def _parse_semver(tag: str) -> tuple[int, ...]:
+    cleaned = tag.strip().lstrip("vV").split("-", 1)[0]
+    parts: list[int] = []
+    for seg in cleaned.split("."):
+        try:
+            parts.append(int(seg))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
+
+
+def check_for_updates(
+    current_version: str = __version__,
+    repo: str = "Kaicho201/SubFetch",
+    timeout: int = 8,
+) -> dict[str, object]:
+    """Query GitHub Releases API for a newer version of SubFetch."""
+    resp = requests.get(
+        f"https://api.github.com/repos/{repo}/releases/latest",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": f"SubFetch/{current_version}"},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    tag = str(data.get("tag_name") or "").strip()
+    latest = tag.lstrip("vV")
+    update_available = bool(latest) and _parse_semver(latest) > _parse_semver(current_version)
+    return {
+        "current": current_version,
+        "latest": latest or current_version,
+        "tag": tag or f"v{current_version}",
+        "update_available": update_available,
+        "url": str(data.get("html_url") or f"https://github.com/{repo}/releases"),
+        "name": str(data.get("name") or tag or f"v{current_version}"),
+    }
